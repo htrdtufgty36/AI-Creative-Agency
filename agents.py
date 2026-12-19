@@ -1,3 +1,51 @@
+import json,time,re
+from agency_core import AGENTS,dependencies,workflow
+PROMPTS={'Project Consultant':'辨識活動、品牌、跨媒介需求；主動詢問缺漏，不虛構事實。單次活動視覺不等同品牌企劃。明確區分使用者要求、建議與未知事項；超出服務範圍時在 unanswered_questions 中說明並請使用者澄清，不要強行分類。','Strategy Planner':'建立定位、受眾、策略及品牌規範。','Creative Director':'遵守品牌及創意 Bible，提出一致的跨媒介創意。不可把待確認授權寫成已取得；不得將自行設計宣傳素材誤解為要求自製交換物品。','Execution Planner':'建立可執行時程、資源及估算成本。','Quality Reviewer':'檢查需求、財務、可行性與跨媒介一致性，分級 Critical/Major/Minor/Suggestion。'}
+SCHEMAS={'brief':{'project_name':'文字','project_types':['activity','brand','cross_media'],'target_audience':'文字','objectives':['文字'],'budget_twd':'整數或 null','requirements':['文字'],'constraints':['文字'],'unanswered_questions':['文字'],'conditions':{'participants_min':'整數或 null','participants_max':'整數或 null','location':'文字或 null','duration':'文字或 null','event_date':'文字或 null','brand_positioning':'文字或 null','price_range':'文字或 null','other_constraints':'文字或 null'}},'strategy':{'positioning':'文字','audience_analysis':'文字','value_proposition':'文字','strategies':['文字'],'success_indicators':['文字']},'brand_bible':{'positioning':'文字','values':['文字'],'personality':['文字'],'tone_of_voice':'文字','visual_identity':{},'restrictions':['文字']},'creative_bible':{'concept':'文字','narrative':'文字','mood':['文字'],'color_palette':['文字'],'visual_style':'文字','creative_rules':['文字'],'forbidden_elements':['文字']},'creative':{'concept':'文字','campaign_name':'文字','slogan':'文字','proposals':['文字'],'media_applications':['文字'],'imag
+def duration(v):
+ try:return float(v)
+ except (ValueError,TypeError):return sum(float(n)*{'ms':.001,'s':1,'m':60,'h':3600}[u] for n,u in re.findall(r'(\d+(?:\.\d+)?)(ms|s|m|h)',str(v or '')))
+
+def api_diagnostic(e):
+ status=getattr(e,'status_code',None)
+ body=getattr(e,'body',None)
+ detail=body.get('error',body) if isinstance(body,dict) else {}
+ if not isinstance(detail,dict):detail={}
+ code=detail.get('code')
+ allowed={'rate_limit_exceeded','context_length_exceeded','json_validate_failed','invalid_request_error','invalid_api_key','model_not_found','model_decommissioned','request_too_large','insufficient_quota','invalid_value','invalid_parameter','internal_server_error'}
+ code=code if isinstance(code,str) and code in allowed else 'unknown'
+ message=detail.get('message','')
+ message=message if isinstance(message,str) else ''
+ # Extract only numeric quota fields; never display raw API messages or request data.
+ quota=[]
+ for label in ('Limit','Used','Requested'):
+  match=re.search(r'\b'+label+r'\s*[:=]?\s*([0-9][0-9,]{0,14})\b',message,re.I)
+  if match:quota.append(label+'='+match.group(1))
+ headers=getattr(getattr(e,'response',None),'headers',{}) or {}
+ for name in ('retry-after','x-ratelimit-remaining-tokens','x-ratelimit-remaining-requests','x-ratelimit-reset-tokens','x-ratelimit-reset-requests'):
+  value=str(headers.get(name,''))
+  if value and re.fullmatch(r'[0-9. smh]{1,40}',value):quota.append(name+'='+value)
+ kind=''
+ for term in ('tokens per minute','tokens per day','requests per minute','requests per day','request too large','context length'):
+  if term in message.lower():kind=term;break
+ return 'HTTP '+str(status)+' | code='+code+(' | '+kind if kind else '')+(' | '+' | '.join(quota) if quota else '')
+
+class API:
+ def __init__(self,key):
+  from groq import Groq
+  self.client=Groq(api_key=key,max_retries=0,timeout=60); self.next=0; self.logs=[]
+ def call(self,agent,task,context,schema):
+  from groq import RateLimitError,APIStatusError
+  error=''
+  for attempt in range(2):
+   wait=max(0,self.next-time.monotonic())
+   if wait>180:raise RuntimeError('額度等待過長，請稍後續跑'+('：'+error if error else ''))
+   time.sleep(wait); start=time.monotonic()
+   try:
+    raw=self.client.chat.completions.with_raw_response.create(model='openai/gpt-oss-120b',messages=[{'role':'system','content':PROMPTS[agent]+' 使用繁體中文，僅輸出 JSON。未知資料標記假設。以 context 中的最新 conditions 結構化已確認條件優先於歷史需求文字，勿把過時數值帶入新成果。'},{'role':'user','content':json.dumps({'task':task,'context':context,'format':schema,'previous_error':error},ensure_ascii=False)}],response_format={'type':'json_object'},max_completion_tokens=5000 if task.startswith(('finance','review')) else 3000)
+    r=raw.parse(); self.logs.append({'agent':agent,'tokens':r.usage.total_tokens,'seconds':round(time.monotonic()-start,2)}); h=raw.headers
+    try: remaining=int(h.get('x-ratelimit-remaining-tokens') or '99999')
+    except (ValueError,TypeError): remaining=99999
     if remaining<4000:self.next=time.monotonic()+duration(h.get('x-ratelimit-reset-tokens'))
     data=json.loads(r.choices[0].message.content)
     if not isinstance(data,dict):raise ValueError('輸出根節點不是 JSON object')
@@ -7,7 +55,7 @@
      from agency_core import finance
      if not isinstance(data['items'],list) or not data['items']:raise ValueError('items 必須是非空陣列')
      finance(data['items'],context.get('budget_twd'))
-    return data
+    return data     
    except RateLimitError as e:
     error=api_diagnostic(e); print('Groq API: '+error,flush=True)
     headers=getattr(getattr(e,'response',None),'headers',{}) or {}
@@ -26,7 +74,7 @@
   ctx={'request':s['request'],'brief':s['brief'],'interview':s['interview'],'dependencies':{k:v['content'] for k,v in s['modules'].items() if k in needed and k!=m and v['status']=='completed'},'approved':[d for d in s['decisions'].values() if d['status']=='approved'],'feedback':feedback,'previous_version':s['modules'].get(m,{}).get('content',{})}
   from controller import conditions
   ctx['conditions']=conditions(s)
-  if m=='finance':
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  if m=='finance':
    ctx={'conditions':conditions(s),'budget_twd':s['brief'].get('budget_twd'),'requirements':s['brief'].get('requirements',[]),'constraints':s['brief'].get('constraints',[]),'execution_resources':s['modules'].get('execution',{}).get('content',{}).get('resources',[]),'approved':ctx['approved'],'feedback':feedback}
    task='finance：依執行資源估價，僅回傳包含 items、assumptions、financial_risks 三個英文鍵的 JSON object。items 逐筆列出真實成本項目，不把小計、總額、剩餘預算或免費工具當作支出重複計入。付款手續費等額外必要成本也要列入。quantity 與 unit_cost_twd 必須是非負 JSON 整數（不得使用字串、逗號、貨幣符號、小數或 null）。無法確認的價格標記估算依據，不假稱已詢價。不要輸出計算過的總額，交由 Python 驗證。'
    return self.call(AGENTS[m],task,ctx,SCHEMAS[m])
@@ -35,3 +83,4 @@
    task='review：逐一核對所有模組與原始需求、已確認決策、跨模組矛盾、未知預算與授權狀態。每筆 issue.module 必須使用 context.allowed_modules 的實際英文 ID，而非中文分類；中文分類放 category。勿以待確認等同已取得。'
    ctx['allowed_modules']=[x for x in workflow(s) if x not in ('review','final')]
    data=self.call(AGENTS[m],task,ctx,SCHEMAS[m]);data['issues']=[normalize_issue(s,i) for i in data['issues'] if isinstance(i,dict)];return data
+  return self.call(AGENTS[m],m,ctx,SCHEMAS[m])
