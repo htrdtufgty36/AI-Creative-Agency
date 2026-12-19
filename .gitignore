@@ -1,0 +1,13 @@
+.streamlit/secrets.toml
+.env
+.env.*
+__pycache__/
+*.py[cod]
+checkpoints/
+checkpoint*.json
+*Checkpoint*.json
+proposal.json
+proposal.html
+proposal.md
+*.tmp
+.DS_Store
