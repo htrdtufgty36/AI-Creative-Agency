@@ -1,3 +1,6 @@
+    if remaining<4000:self.next=time.monotonic()+duration(h.get('x-ratelimit-reset-tokens'))
+    data=json.loads(r.choices[0].message.content)
+    if not isinstance(data,dict):raise ValueError('輸出根節點不是 JSON object')
     missing=set(schema)-set(data)
     if missing:raise ValueError('缺少輸出欄位：'+', '.join(sorted(missing)))
     if task.startswith('finance'):
@@ -32,4 +35,3 @@
    task='review：逐一核對所有模組與原始需求、已確認決策、跨模組矛盾、未知預算與授權狀態。每筆 issue.module 必須使用 context.allowed_modules 的實際英文 ID，而非中文分類；中文分類放 category。勿以待確認等同已取得。'
    ctx['allowed_modules']=[x for x in workflow(s) if x not in ('review','final')]
    data=self.call(AGENTS[m],task,ctx,SCHEMAS[m]);data['issues']=[normalize_issue(s,i) for i in data['issues'] if isinstance(i,dict)];return data
-  return self.call(AGENTS[m],m,ctx,SCHEMAS[m])
