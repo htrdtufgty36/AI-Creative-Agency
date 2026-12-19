@@ -40,6 +40,52 @@ def api_diagnostic(e):
   if term in message.lower():kind=term;break
  return 'HTTP '+str(status)+' | code='+code+(' | '+kind if kind else '')+(' | '+' | '.join(quota) if quota else '')
 
+
+# Estimates are deliberately conservative, not an exact Groq tokenizer.
+def estimate_tokens(value):
+ text=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,separators=(',',':'))
+ return len(re.findall(r'[^\x00-\x7f]',text))+((len(re.sub(r'[^\x00-\x7f]','',text))+2)//3)
+
+def compact(value,cap):
+ if isinstance(value,str):
+  if estimate_tokens(value)<=cap:return value
+  lo,hi=0,len(value)
+  while lo<hi:
+   mid=(lo+hi+1)//2
+   if estimate_tokens(value[:mid])<=max(0,cap-18):lo=mid
+   else:hi=mid-1
+  return value[:lo]+' [內容節錄]'
+ if isinstance(value,list):
+  return [compact(v,max(24,cap//max(1,len(value)))) for v in value]
+ if isinstance(value,dict):
+  return {k:compact(v,max(24,cap//max(1,len(value)))) for k,v in value.items()}
+ return value
+
+def budget_messages(agent,task,context,schema,feedback_error,ceiling):
+ system=PROMPTS[agent]+' 使用繁體中文，僅輸出 JSON。未知資料標記假設。以 context 中的最新 conditions 結構化已確認條件優先於歷史需求文字，勿把過時數值帶入新成果。節錄內容不得視為完整證據；缺少資訊請標記待確認。'
+ output=5000 if task.startswith(('finance','review')) else 3000
+ minimum=2500 if task.startswith(('finance','review')) else 1800
+ ctx=dict(context)
+ def messages():
+  return [{'role':'system','content':system},{'role':'user','content':json.dumps({'task':task,'context':ctx,'format':schema,'previous_error':feedback_error},ensure_ascii=False,separators=(',',':'))}]
+ def cost():return sum(estimate_tokens(m['content']) for m in messages())+80
+ # Never alter stored state. Keep current conditions, feedback, requirements,
+ # constraints, approved decisions, and finance resource inputs intact.
+ for key in ('previous_version','interview','request','brief','dependencies'):
+  if cost()+output<=ceiling:break
+  if key not in ctx:continue
+  if key=='brief' and isinstance(ctx[key],dict):
+   ctx[key]={k:(v if k in ('requirements','constraints','conditions','budget_twd','objectives') else compact(v,180)) for k,v in ctx[key].items()}
+  elif key=='dependencies' and isinstance(ctx[key],dict):
+   ctx[key]={k:compact(v,700 if k in ('brand_bible','creative_bible') else 500) for k,v in ctx[key].items()}
+  else:ctx[key]=compact(ctx[key],350 if key=='request' else 180)
+ if ceiling<TPM_LIMIT-TPM_MARGIN:
+  output=max(minimum,output-(TPM_LIMIT-TPM_MARGIN-ceiling)//2)
+ if cost()+output>ceiling:output=max(minimum,min(output,ceiling-cost()))
+ if cost()+output>ceiling:
+  raise RuntimeError('Token 預算不足：保留必要條件及最低輸出額度後仍超限；請縮短需求或分段企劃。')
+ return messages(),output
+
 class API:
  def __init__(self,key):
   from groq import Groq
@@ -48,12 +94,14 @@ class API:
   from groq import RateLimitError,APIStatusError
   error=''
   feedback_error=''
+  ceiling=TPM_LIMIT-TPM_MARGIN
   for attempt in range(3):
    wait=max(0,self.next-time.monotonic())
    if wait>180:raise RuntimeError('額度等待過長，請稍後續跑'+('：'+error if error else ''))
    time.sleep(wait); start=time.monotonic()
    try:
-    raw=self.client.chat.completions.with_raw_response.create(model='openai/gpt-oss-120b',messages=[{'role':'system','content':PROMPTS[agent]+' 使用繁體中文，僅輸出 JSON。未知資料標記假設。以 context 中的最新 conditions 結構化已確認條件優先於歷史需求文字，勿把過時數值帶入新成果。'},{'role':'user','content':json.dumps({'task':task,'context':context,'format':schema,'previous_error':feedback_error},ensure_ascii=False)}],response_format={'type':'json_object'},max_completion_tokens=5000 if task.startswith(('finance','review')) else 3000)
+    messages,output=budget_messages(agent,task,context,schema,feedback_error,ceiling)
+    raw=self.client.chat.completions.with_raw_response.create(model='openai/gpt-oss-120b',messages=messages,response_format={'type':'json_object'},max_completion_tokens=output)
     r=raw.parse(); self.logs.append({'agent':agent,'tokens':r.usage.total_tokens,'seconds':round(time.monotonic()-start,2)}); h=raw.headers
     try: remaining=int(h.get('x-ratelimit-remaining-tokens') or '99999')
     except (ValueError,TypeError): remaining=99999
@@ -76,7 +124,8 @@ class API:
     if 'request too large' in error or 'tokens per day' in error or 'requests per day' in error:break
     if 'tokens per minute' in error:
      if requested is not None and requested>(limit or TPM_LIMIT):
-      error+=' | 單次請求超過上限，需精簡輸入；未降低輸出上限';break
+      ceiling-=requested-(limit or TPM_LIMIT)+TPM_MARGIN
+      continue
      # A near-limit request needs a nearly full bucket. Wait a full minute
      # rather than repeatedly retrying at the edge of the available quota.
      delay=max(65,duration(headers.get('retry-after')),duration(headers.get('x-ratelimit-reset-tokens'))+2)
@@ -86,10 +135,14 @@ class API:
     if delay>MAX_WAIT:break
    except APIStatusError as e:
     error=api_diagnostic(e); print('Groq API: '+error,flush=True)
+    if getattr(e,'status_code',None)==413 and ('tokens per minute' in error or 'request too large' in error):
+     requested=quota_number(error,'Requested'); limit=quota_number(error,'Limit') or TPM_LIMIT
+     ceiling-=max(TPM_MARGIN,(requested or limit)-limit+TPM_MARGIN)
+     continue
     if getattr(e,'status_code',None) not in (408,500,502,503,504):break
     self.next=time.monotonic()+2
    except RuntimeError as e:
-    if str(e).startswith('輸出達到 Token 上限'):raise
+    if str(e).startswith(('輸出達到 Token 上限','Token 預算不足')):raise
     error=type(e).__name__
    except (ValueError,KeyError,TypeError) as e:
     error=type(e).__name__+'：輸出格式或欄位驗證失敗'
@@ -108,6 +161,7 @@ class API:
   if m=='review':
    from agency_core import normalize_issue
    task='review：逐一核對所有模組與原始需求、已確認決策、跨模組矛盾、未知預算與授權狀態。每筆 issue.module 必須使用 context.allowed_modules 的實際英文 ID，而非中文分類；中文分類放 category。勿以待確認等同已取得。'
+   ctx['dependencies']={k:v['content'] for k,v in s['modules'].items() if k not in ('review','final') and v['status']=='completed'}
    ctx['allowed_modules']=[x for x in workflow(s) if x not in ('review','final')]
    data=self.call(AGENTS[m],task,ctx,SCHEMAS[m]);data['issues']=[normalize_issue(s,i) for i in data['issues'] if isinstance(i,dict)];return data
   return self.call(AGENTS[m],m,ctx,SCHEMAS[m])
